@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WebAR Fotolistrik — Template Markerless (Debugged)</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Arial}
+    #ui{position:fixed;left:12px;top:12px;background:rgba(255,255,255,0.95);backdrop-filter:blur(4px);padding:10px;border-radius:10px;z-index:5;max-width:340px}
+    #ui h3{margin:0 0 6px 0;font-size:16px}
+    #ui .row{display:flex;gap:6px;margin-bottom:6px;align-items:center}
+    #canvasGraph{width:100%;height:140px;background:#fff;border-radius:8px;display:block}
+    #enter-ar{display:block;margin-top:6px}
+    #overlayMeter{position:fixed;right:12px;top:12px;z-index:5;background:rgba(0,0,0,0.6);color:#fff;padding:8px;border-radius:8px}
+    #hint{position:fixed;left:50%;transform:translateX(-50%);bottom:24px;background:rgba(0,0,0,0.6);color:#fff;padding:8px 12px;border-radius:8px;z-index:5}
+    canvas{display:block}
+    #log{position:fixed;right:12px;bottom:12px;background:rgba(0,0,0,0.6);color:#fff;padding:8px;border-radius:8px;z-index:5;max-width:320px;max-height:120px;overflow:auto;font-size:12px}
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <h3>Eksperimen Efek Fotolistrik</h3>
+    <div class="row">
+      <label>Wavelength:</label>
+      <select id="wavelength">
+        <option value="400">UV (400 nm)</option>
+        <option value="450">Biru (450 nm)</option>
+        <option value="532">Hijau (532 nm)</option>
+        <option value="650">Merah (650 nm)</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>Material:</label>
+      <select id="material">
+        <option value="2.28">Sodium (Na) — φ = 2.28 eV</option>
+        <option value="2.3">Potassium (K) — φ = 2.30 eV</option>
+        <option value="4.3">Copper (Cu) — φ = 4.30 eV</option>
+        <option value="4.65">Zinc (Zn) — φ = 4.65 eV</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>Tegangan (V):</label>
+      <input id="voltage" type="range" min="-5" max="5" step="0.01" value="0" style="flex:1">
+      <span id="voltageVal">0 V</span>
+    </div>
+    <div class="row">
+      <button id="resetBtn">Reset</button>
+      <button id="enter-ar">Aktifkan AR (WebXR)</button>
+    </div>
+    <canvas id="canvasGraph" width="280" height="140"></canvas>
+  </div>
+
+  <div id="overlayMeter">Arus: <span id="currentVal">0.000 µA</span></div>
+  <div id="hint">Tap di layar / klik untuk menempatkan eksperimen</div>
+  <div id="log" aria-hidden="false"></div>
+
+  <!-- three.js (core only) -->
+  <script src="https://unpkg.com/three@0.158.0/build/three.min.js"></script>
+  <!-- Chart.js UMD build (v2.9.4) to avoid ESM parsing errors in older browsers -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@2.9.4/dist/Chart.min.js"></script>
+
+  <script>
+  // Wrap everything to run after DOM is ready to avoid accidental early access
+  document.addEventListener('DOMContentLoaded', ()=>{
+    // --- small logger for debugging in-page ---
+    const logEl = document.getElementById('log');
+    function log(...args){ console.log(...args); if(logEl) logEl.textContent += args.join(' ') + '\n'; }
+
+    // --- Feature guards ---
+    if(typeof THREE === 'undefined'){ alert('Three.js tidak dimuat. Periksa koneksi CDN.'); log('Three.js not loaded'); return; }
+
+    // --- Utility physics & constants ---
+    const hc_eVnm = 1239.841984; // eV*nm
+
+    // --- Scene setup ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+    camera.position.set(0,1.6,2);
+    const renderer = new THREE.WebGLRenderer({antialias:true,alpha:true});
+    renderer.setPixelRatio(window.devicePixelRatio || 1);
+    renderer.setSize(window.innerWidth,window.innerHeight);
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // lights
+    const amb = new THREE.HemisphereLight(0xffffff,0x444444,0.7); scene.add(amb);
+    const dir = new THREE.DirectionalLight(0xffffff,0.6); dir.position.set(1,2,0.5); scene.add(dir);
+
+    // reticle for hit-test placement
+    const ringGeo = new THREE.RingGeometry(0.07,0.09,32);
+    ringGeo.rotateX(-Math.PI/2);
+    const reticle = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({color:0x00ffcc,transparent:true,opacity:0.9}));
+    reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
+
+    // experiment group (to be placed in AR)
+    const expGroup = new THREE.Group(); expGroup.visible = false; scene.add(expGroup);
+
+    // plate
+    const plateGeo = new THREE.CircleGeometry(0.25,32);
+    const plateMat = new THREE.MeshStandardMaterial({color:0x222244,metalness:0.8,roughness:0.4});
+    const plate = new THREE.Mesh(plateGeo,plateMat); plate.rotateX(-Math.PI/2); plate.position.y = 0.01; expGroup.add(plate);
+
+    // light source (simple cylinder + beam)
+    const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.02,0.08,12), new THREE.MeshStandardMaterial({emissive:0xffffaa,emissiveIntensity:1}));
+    lamp.position.set(0.0,0.08,0.15); expGroup.add(lamp);
+
+    const beamGeo = new THREE.ConeGeometry(0.15,0.4,32,1,true);
+    const beamMat = new THREE.MeshBasicMaterial({color:0xffff88,transparent:true,opacity:0.25,depthWrite:false});
+    const beam = new THREE.Mesh(beamGeo,beamMat); beam.position.set(0,0.06,0.02); beam.rotateX(Math.PI); expGroup.add(beam);
+
+    // electron particles pool
+    const electrons = [];
+    const electronGeo = new THREE.SphereGeometry(0.008,8,8);
+    const electronMat = new THREE.MeshBasicMaterial({color:0x66ccff});
+    function spawnElectron(origin){
+      const s = new THREE.Mesh(electronGeo,electronMat);
+      s.position.copy(origin);
+      s.userData.v = new THREE.Vector3((Math.random()-0.5)*0.02,0.02+Math.random()*0.02,(Math.random()-0.4)*0.02);
+      scene.add(s); electrons.push(s);
+      // auto remove after 3s
+      setTimeout(()=>{ if(s.parent) scene.remove(s); const i = electrons.indexOf(s); if(i>=0) electrons.splice(i,1); },3000);
+    }
+
+    // --- UI elements ---
+    const wavelengthEl = document.getElementById('wavelength');
+    const materialEl = document.getElementById('material');
+    const voltageEl = document.getElementById('voltage');
+    const voltageVal = document.getElementById('voltageVal');
+    const currentVal = document.getElementById('currentVal');
+    const resetBtn = document.getElementById('resetBtn');
+    const enterARBtn = document.getElementById('enter-ar');
+
+    voltageEl.addEventListener('input', ()=>{ voltageVal.textContent = voltageEl.value + ' V'; updateCurrentDisplay(); });
+    resetBtn.addEventListener('click', ()=>{ stopExperiment(); });
+
+    // Chart (arus vs tegangan) — guarded: Chart might not exist in some environments
+    let chart = null;
+    try{
+      if(typeof Chart !== 'undefined'){
+        const ctx = document.getElementById('canvasGraph').getContext('2d');
+        chart = new Chart(ctx,{type:'line',data:{labels:[],datasets:[{label:'Arus (µA)',data:[],fill:false}]},options:{animation:false,legend:{display:false},scales:{xAxes:[{display:false}]}}});
+      } else {
+        log('Chart.js tidak tersedia — grafik dinonaktifkan');
+      }
+    }catch(err){ console.warn('Chart init error',err); log('Chart init error: '+err); }
+
+    // experiment state
+    let lastSpawn = 0;
+    let placed = false;
+    let incidentEnergy = 0; // in eV
+    let workFunction = parseFloat(materialEl.value || '2.28');
+    let stoppingV = parseFloat(voltageEl.value || '0');
+
+    materialEl.addEventListener('change', ()=>{ workFunction = parseFloat(materialEl.value); evaluatePhotoelectric(); });
+    wavelengthEl.addEventListener('change', ()=>{ evaluatePhotoelectric(); });
+    voltageEl.addEventListener('input', ()=>{ stoppingV = parseFloat(voltageEl.value); updateCurrentDisplay(); });
+
+    // compute photon energy from wavelength nm
+    function photonEnergy_eV(lambda_nm){ return hc_eVnm / lambda_nm; }
+
+    function evaluatePhotoelectric(){
+      const lambda = parseFloat(wavelengthEl.value);
+      incidentEnergy = photonEnergy_eV(lambda);
+      // kinetic energy max = E_photon - phi
+      const Kmax = Math.max(0, incidentEnergy - workFunction);
+      // simple model: if Kmax>0 then electrons emitted; emission rate proportional to Kmax
+      expGroup.userData.emitting = Kmax > 0;
+      expGroup.userData.Kmax = Kmax;
+      updateCurrentDisplay();
+    }
+
+    function updateCurrentDisplay(){
+      // simple relation: photocurrent proportional to Kmax and reduced by stopping potential
+      const K = expGroup.userData.Kmax || 0;
+      const Vstop = stoppingV;
+      let IuA = 0;
+      if(K > 0){
+        const effective = Math.max(0, K - Math.max(0,Vstop));
+        IuA = Math.min(100, 30 * effective); // scale for visible numbers
+      }
+      currentVal.textContent = IuA.toFixed(3) + ' µA';
+
+      // update chart if present
+      if(chart){
+        chart.data.labels.push((new Date()).toLocaleTimeString());
+        chart.data.datasets[0].data.push(IuA);
+        if(chart.data.labels.length>20){ chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+        chart.update();
+      }
+    }
+
+    function stopExperiment(){
+      if(chart){ chart.data.labels = []; chart.data.datasets[0].data = []; chart.update(); }
+      electrons.forEach(e=>{ if(e.parent) scene.remove(e); }); electrons.length=0;
+      expGroup.visible = false; placed=false; reticle.visible=false; document.getElementById('hint').style.display='block';
+      currentVal.textContent='0.000 µA';
+      log('Experiment reset');
+    }
+
+    // animation loop
+    const clock = new THREE.Clock();
+
+    // XR related variables
+    let xrSession = null; let xrRefSpace = null; let hitTestSource = null;
+
+    // core render loop (works both in XR and non-XR)
+    renderer.setAnimationLoop(function(time, xrFrame){
+      const dt = clock.getDelta();
+
+      // electron motion
+      for(let i = electrons.length-1; i>=0; i--){
+        const e = electrons[i];
+        const decel = Math.max(0, stoppingV) * 0.05; // arbitrary
+        e.userData.v.y -= decel * dt;
+        e.position.addScaledVector(e.userData.v, dt * 60); // scale by dt for consistent speed
+        if(e.position.y < -0.5){ if(e.parent) scene.remove(e); electrons.splice(i,1); }
+      }
+
+      // spawn logic
+      if(expGroup.visible && expGroup.userData.emitting){
+        const now = performance.now();
+        const rate = 200 - Math.min(180, (expGroup.userData.Kmax||0)*40);
+        if(now - lastSpawn > rate){
+          const origin = new THREE.Vector3(); origin.setFromMatrixPosition(plate.matrixWorld);
+          origin.y += 0.02; origin.x += (Math.random()-0.5)*0.12; origin.z += (Math.random()-0.5)*0.12;
+          spawnElectron(origin);
+          lastSpawn = now; updateCurrentDisplay();
+        }
+      }
+
+      // XR hit-test update (if in an XR session)
+      if(xrFrame && hitTestSource && xrRefSpace){
+        try{
+          const hits = xrFrame.getHitTestResults(hitTestSource);
+          if(hits && hits.length>0){
+            const hitPose = hits[0].getPose(xrRefSpace);
+            if(hitPose){ reticle.visible = true; reticle.matrix.fromArray(hitPose.transform.matrix); }
+            else reticle.visible = false;
+          } else { reticle.visible = false; }
+        }catch(err){ console.warn('Hit-test frame error',err); }
+      }
+
+      renderer.render(scene,camera);
+    });
+
+    // --- Basic non-WebXR placement (click/tap) ---
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+    function onPointerDown(e){
+      if(xrSession) return; // handled by XR
+      mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+      mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(mouse,camera);
+      const plane = new THREE.Plane(new THREE.Vector3(0,1,0),0);
+      const intersect = new THREE.Vector3();
+      raycaster.ray.intersectPlane(plane,intersect);
+      placeExperiment(intersect);
+    }
+    window.addEventListener('pointerdown', onPointerDown);
+
+    function placeExperiment(position){
+      expGroup.position.copy(position);
+      expGroup.visible = true; placed=true; document.getElementById('hint').style.display='none';
+      evaluatePhotoelectric();
+      log('Placed experiment at', position.toArray());
+    }
+
+    // --- WebXR hit-test placement ---
+    async function initXR(){
+      if(!navigator.xr){ alert('WebXR tidak tersedia pada browser ini. Gunakan fallback click-to-place.'); log('navigator.xr not present'); return; }
+
+      // check support for immersive-ar (not all browsers/devices support it)
+      let supported = false;
+      try{ supported = await navigator.xr.isSessionSupported && await navigator.xr.isSessionSupported('immersive-ar'); }catch(e){ supported = false; }
+      if(!supported){ alert('Perangkat/Browser tidak mendukung immersive-ar. Gunakan fallback click-to-place.'); log('immersive-ar not supported'); return; }
+
+      try{
+        xrSession = await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],domOverlay:{root:document.body}});
+        renderer.xr.setSession(xrSession);
+        xrRefSpace = await xrSession.requestReferenceSpace('local');
+        const viewerRefSpace = await xrSession.requestReferenceSpace('viewer');
+        hitTestSource = await xrSession.requestHitTestSource({space:viewerRefSpace});
+
+        xrSession.addEventListener('end', ()=>{
+          if(hitTestSource && typeof hitTestSource.cancel === 'function') hitTestSource.cancel();
+          hitTestSource = null; xrSession = null; reticle.visible=false; log('XR session ended');
+        });
+
+        log('XR session started');
+      }catch(err){ console.error(err); alert('Gagal memulai XR session: '+err); log('XR init error: '+err); }
+    }
+
+    // when user taps reticle to place (in XR)
+    window.addEventListener('click', (e)=>{
+      if(reticle.visible && !placed && xrSession){
+        expGroup.position.setFromMatrixPosition(reticle.matrix);
+        expGroup.quaternion.setFromRotationMatrix(reticle.matrix);
+        expGroup.visible=true; placed=true; document.getElementById('hint').style.display='none';
+        evaluatePhotoelectric();
+        log('Placed experiment via reticle');
+      }
+    });
+
+    enterARBtn.addEventListener('click', ()=>{ initXR(); });
+
+    // responsiveness
+    window.addEventListener('resize', ()=>{ camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth,window.innerHeight); });
+
+    // initial start
+    evaluatePhotoelectric();
+    log('Template initialized');
+
+  }); // DOMContentLoaded
+  </script>
+</body>
+</html>
